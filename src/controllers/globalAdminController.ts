@@ -159,7 +159,7 @@ export const getGlobalOverview = async (req: Request, res: Response) => {
       const [resPending]: any = await dbPool.query(
         `SELECT cmr.community_member_relation_id, cmr.community_id, cmr.member_id, cmr.is_approved, cmr.added_on,
                 c.community_name, c.community_number, c.community_uuid,
-                mp.first_name, mp.surname, mp.father_name, mp.phone_number, mp.village
+                mp.first_name, mp.surname, mp.father_name, mp.phone_number, mp.current_resident as village
          FROM tbl_community_member_relation cmr
          JOIN tbl_community c ON cmr.community_id = c.community_id
          JOIN tbl_member_profile mp ON cmr.member_id = mp.member_id
@@ -174,7 +174,7 @@ export const getGlobalOverview = async (req: Request, res: Response) => {
     // Fetch all active members grouped with their community memberships
     try {
       const [resMembers]: any = await dbPool.query(
-        `SELECT mp.member_id, mp.first_name, mp.surname, mp.father_name, mp.phone_number, mp.village, mp.is_community_admin,
+        `SELECT mp.member_id, mp.first_name, mp.surname, mp.father_name, mp.phone_number, mp.current_resident as village, mp.is_community_admin,
                 cmr.community_id, cmr.is_approved, cmr.is_login_active,
                 c.community_name, c.community_number, c.community_uuid
          FROM tbl_member_profile mp
@@ -301,6 +301,39 @@ export const copyUserToCommunity = async (req: Request, res: Response) => {
       );
     }
 
+    // Sync family relationships to target community if related members are also present in target community
+    try {
+      const [existingRels]: any = await dbPool.query(
+        `SELECT fr.* FROM tbl_family_relationships fr
+         JOIN tbl_community_member_relation cmr 
+           ON fr.to_member_id = cmr.member_id 
+           AND cmr.community_id = ? 
+           AND cmr.is_approved = 1
+         WHERE fr.from_member_id = ? AND fr.is_active = 1`,
+        [target_community_id, member_id]
+      );
+
+      for (const r of existingRels) {
+        const [alreadyInTarget]: any = await dbPool.query(
+          `SELECT relationship_id FROM tbl_family_relationships
+           WHERE from_member_id = ? AND to_member_id = ? AND community_id = ?`,
+          [r.from_member_id, r.to_member_id, target_community_id]
+        );
+        if (alreadyInTarget.length === 0) {
+          await dbPool.query(
+            `INSERT INTO tbl_family_relationships
+             (relationship_uuid, from_member_id, to_member_id, relationship_label, inverse_label,
+              community_id, added_by_member_id, is_verified, is_active, source)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?)`,
+            [uuidv4(), r.from_member_id, r.to_member_id, r.relationship_label, r.inverse_label,
+             target_community_id, r.added_by_member_id, r.source || 'global_admin']
+          );
+        }
+      }
+    } catch (relSyncErr) {
+      console.warn("Relationship sync warning on copy:", relSyncErr);
+    }
+
     // Add session event notification for copy
     addSessionEvent({
       member_id,
@@ -341,6 +374,14 @@ export const moveUserCommunity = async (req: Request, res: Response) => {
     await dbPool.query(
       `DELETE FROM tbl_community_member_relation WHERE member_id = ? AND community_id = ?`,
       [member_id, source_community_id]
+    );
+
+    // Also update family relationships community_id if moved
+    await dbPool.query(
+      `UPDATE tbl_family_relationships 
+       SET community_id = ? 
+       WHERE (from_member_id = ? OR to_member_id = ?) AND community_id = ?`,
+      [target_community_id, member_id, member_id, source_community_id]
     );
 
     // Insert relation for target community if not exists
@@ -534,57 +575,5 @@ export const acknowledgeSwitch = async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error("acknowledgeSwitch Error:", error);
     return sendResponse(res, 500, false, "Failed to acknowledge switch");
-  }
-};
-
-/**
- * 9. Admin Direct Chat (Messages Store)
- */
-interface ChatMessage {
-  id: string;
-  sender_phone: string;
-  sender_name: string;
-  is_from_admin: boolean;
-  message: string;
-  created_at: string;
-}
-
-const chatMessagesStore: ChatMessage[] = [];
-
-export const getAdminChatMessages = async (req: Request, res: Response) => {
-  try {
-    const { phone_number } = req.query;
-    const userPhone = String(phone_number || "");
-    
-    const messages = chatMessagesStore.filter(
-      (m) => m.sender_phone === userPhone || m.is_from_admin
-    );
-
-    return sendResponse(res, 200, true, "Chat Messages Fetched", { messages });
-  } catch (error: any) {
-    return sendResponse(res, 500, false, "Failed to fetch chat messages");
-  }
-};
-
-export const sendAdminChatMessage = async (req: Request, res: Response) => {
-  try {
-    const { phone_number, sender_name, message, is_from_admin } = req.body;
-    if (!message) {
-      return sendResponse(res, 400, false, "Message is required");
-    }
-
-    const newMessage: ChatMessage = {
-      id: uuidv4(),
-      sender_phone: phone_number || "9999900001",
-      sender_name: sender_name || "User",
-      is_from_admin: !!is_from_admin,
-      message,
-      created_at: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-
-    chatMessagesStore.push(newMessage);
-    return sendResponse(res, 200, true, "Message sent", { message: newMessage });
-  } catch (error: any) {
-    return sendResponse(res, 500, false, "Failed to send chat message");
   }
 };

@@ -108,7 +108,8 @@ export class DonorModel {
 
     const conditions: string[] = [
       "(mp.is_demo_account = 0 OR mp.is_demo_account IS NULL)",
-      // Removed invalid "l.is_active" condition
+      "cmr.is_approved = 1",
+      "cmr.is_login_active = 1"
     ];
     const params: any[] = [];
 

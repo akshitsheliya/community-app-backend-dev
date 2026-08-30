@@ -8,8 +8,6 @@ import {
   removeUserFromCommunity,
   getUserSessionStatus,
   acknowledgeSwitch,
-  getAdminChatMessages,
-  sendAdminChatMessage,
 } from "../controllers/globalAdminController";
 
 const router = Router();
@@ -23,8 +21,5 @@ router.post("/remove-user", removeUserFromCommunity);
 
 router.get("/session-status", getUserSessionStatus);
 router.post("/acknowledge-switch", acknowledgeSwitch);
-
-router.get("/chat-messages", getAdminChatMessages);
-router.post("/send-chat-message", sendAdminChatMessage);
 
 export default router;

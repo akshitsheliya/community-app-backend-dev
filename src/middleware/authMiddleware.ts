@@ -105,13 +105,26 @@ export const verifyToken = async (
       [decoded.user_uuid]
     );
 
+    // Resolve active community: prioritize x-community-uuid / x-community-id header from client
+    let activeCommunityUuid = decoded.community_uuid;
+    const headerCommunityHeader = (req.headers['x-community-uuid'] as string) || (req.headers['x-community-id'] as string);
+    if (headerCommunityHeader) {
+      const [customComm]: any = await dbPool.query(
+        "SELECT community_id, community_uuid FROM tbl_community WHERE community_uuid = ? OR community_id = ?",
+        [headerCommunityHeader, isNaN(Number(headerCommunityHeader)) ? 0 : Number(headerCommunityHeader)]
+      );
+      if (customComm && customComm.length > 0) {
+        activeCommunityUuid = customComm[0].community_uuid;
+      }
+    }
+
     const [communityRows]: any = await dbPool.query(
       "SELECT community_id FROM tbl_community WHERE community_uuid = ?",
-      [decoded.community_uuid]
+      [activeCommunityUuid]
     );
 
     if (userRows.length === 0 || communityRows.length === 0) {
-      logger.error("Session expired or user/community not found", { decoded });
+      logger.error("Session expired or user/community not found", { decoded, activeCommunityUuid });
       res.status(401).json({
         success: false,
         message: "Session expired. Please log in again."
@@ -128,7 +141,7 @@ export const verifyToken = async (
       user_uuid: decoded.user_uuid,
       phone_number: decoded.phone_number,
       community_id,
-      community_uuid: decoded.community_uuid,
+      community_uuid: activeCommunityUuid,
       // member_id,
     };
 

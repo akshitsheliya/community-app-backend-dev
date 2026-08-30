@@ -211,14 +211,18 @@ export const searchMatchingFamilies = async (params: {
   excludeMemberId: number;
 }) => {
   const { communityId, firstName, fatherName, surname, excludeMemberId } = params;
-  
-  // Find members with matching father_name or surname
-  const [rows]: any = await dbPool.query(
-    `SELECT DISTINCT
+
+  const cleanFirstName = (firstName || '').trim().toLowerCase();
+  const rawFather = (fatherName || '').trim();
+  const cleanFatherName = (rawFather === '-' || rawFather.toLowerCase() === 'unknown' ? '' : rawFather).toLowerCase();
+  const cleanSurname = (surname || '').trim().toLowerCase();
+
+  // 1. Fetch all approved families in the community (with head details)
+  const [families]: any = await dbPool.query(
+    `SELECT 
        fam.family_sr_id,
        fam.family_uuid,
        fam.number_of_family_members,
-       -- Family head details
        head.member_id as head_member_id,
        head.member_uuid as head_member_uuid,
        head.first_name as head_first_name,
@@ -226,47 +230,104 @@ export const searchMatchingFamilies = async (params: {
        head.surname as head_surname,
        head.gender as head_gender,
        head.phone_number as head_phone,
-       head.profile_photo as head_photo,
-       -- Match scoring
-       CASE 
-         WHEN head.first_name = ? THEN 100  -- If head's name matches our father_name
-         WHEN head.surname = ? THEN 60
-         WHEN head.father_name = ? THEN 40  -- Same father (potential sibling family)
-         ELSE 20
-       END as match_score,
-       -- Match reasons
-       GROUP_CONCAT(
-         DISTINCT CASE 
-           WHEN head.first_name = ? THEN CONCAT('Head name matches your father: ', head.first_name)
-           WHEN head.surname = ? THEN CONCAT('Same surname: ', head.surname)  
-           WHEN head.father_name = ? THEN CONCAT('Same father name: ', head.father_name)
-         END
-         SEPARATOR ' • '
-       ) as match_reason
+       head.profile_photo as head_photo
      FROM tbl_families fam
      JOIN tbl_member_profile head ON fam.family_main_member_id = head.member_id
      JOIN tbl_community_member_relation cmr ON head.member_id = cmr.member_id
      WHERE cmr.community_id = ?
        AND cmr.is_approved = 1
-       AND head.member_id != ?
-       AND (
-         head.first_name = ?      -- Head is your father
-         OR head.surname = ?      -- Same surname
-         OR head.father_name = ?  -- Same father (siblings)
-       )
-     GROUP BY fam.family_sr_id
-     ORDER BY match_score DESC
-     LIMIT 10`,
-    [
-      fatherName, surname, fatherName,      // For CASE scoring
-      fatherName, surname, fatherName,      // For reason
-      communityId,
-      excludeMemberId,
-      fatherName, surname, fatherName       // For WHERE
-    ]
+       AND head.member_id != ?`,
+    [communityId, excludeMemberId]
   );
-  
-  return rows;
+
+  if (!families || families.length === 0) {
+    return [];
+  }
+
+  // 2. Fetch all members of these families for deep member matching
+  const familySrIds = families.map((f: any) => f.family_sr_id);
+  let familyMembers: any[] = [];
+  if (familySrIds.length > 0) {
+    try {
+      const [members]: any = await dbPool.query(
+        `SELECT member_id, family_sr_id, first_name, father_name, surname, gender
+         FROM tbl_member_profile
+         WHERE family_sr_id IN (?) AND member_id != ?`,
+        [familySrIds, excludeMemberId]
+      );
+      familyMembers = members || [];
+    } catch (e) {
+      familyMembers = [];
+    }
+  }
+
+  const matches: any[] = [];
+
+  for (const fam of families) {
+    let score = 0;
+    const reasons: string[] = [];
+
+    const headFirst = (fam.head_first_name || '').trim().toLowerCase();
+    const headFather = (fam.head_father_name || '').trim().toLowerCase();
+    const headSurname = (fam.head_surname || '').trim().toLowerCase();
+
+    // 1. Parent Match: Is candidate the father of the family head? (e.g. Ramesh Patel -> Rajesh Ramesh Patel)
+    if (cleanFirstName && headFather && headFather === cleanFirstName) {
+      score = Math.max(score, 95);
+      reasons.push(`Family head ${fam.head_first_name}'s father is ${fam.head_father_name} (matches your name)`);
+    }
+
+    // 2. Child Match: Is family head the father of candidate? (e.g. Rajesh Patel -> father Ramesh)
+    if (cleanFatherName && headFirst && headFirst === cleanFatherName) {
+      score = Math.max(score, 95);
+      reasons.push(`Family head ${fam.head_first_name} matches your father's name`);
+    }
+
+    // 3. Sibling Match: Same father & surname
+    if (cleanFatherName && headFather && headFather === cleanFatherName && cleanSurname && headSurname === cleanSurname) {
+      score = Math.max(score, 85);
+      reasons.push(`Same father (${fam.head_father_name}) & surname (${fam.head_surname}) - Potential sibling`);
+    }
+
+    // 4. Surname match
+    if (cleanSurname && headSurname && headSurname === cleanSurname) {
+      if (score === 0) {
+        score = 50;
+      }
+      reasons.push(`Same surname: ${fam.head_surname}`);
+    }
+
+    // 5. Deep Match against other members in the family
+    const otherMembers = familyMembers.filter(
+      (m: any) => m.family_sr_id === fam.family_sr_id && m.member_id !== fam.head_member_id
+    );
+    for (const m of otherMembers) {
+      const mFirst = (m.first_name || '').trim().toLowerCase();
+      const mFather = (m.father_name || '').trim().toLowerCase();
+
+      if (cleanFirstName && mFather && mFather === cleanFirstName) {
+        score = Math.max(score, 90);
+        reasons.push(`Family member ${m.first_name}'s father is ${m.father_name} (matches your name)`);
+      }
+
+      if (cleanFatherName && mFirst && mFirst === cleanFatherName) {
+        score = Math.max(score, 90);
+        reasons.push(`Family member ${m.first_name} matches your father's name`);
+      }
+    }
+
+    if (score > 0) {
+      const uniqueReasons = Array.from(new Set(reasons));
+      matches.push({
+        ...fam,
+        match_score: score,
+        match_reason: uniqueReasons.join(' • ')
+      });
+    }
+  }
+
+  matches.sort((a, b) => b.match_score - a.match_score);
+  return matches.slice(0, 10);
 };
 
 /**
@@ -332,11 +393,17 @@ export const approveAndLinkMember = async (
     if (request.target_member_id && request.claimed_relationship) {
       const { getInverseLabel } = require('../helpers/relationshipHelper');
       
-      const forwardLabel = request.claimed_relationship.toLowerCase();
+      const claimedRole = request.claimed_relationship.toLowerCase();
       const requesterGender = requester?.gender || 'Male';
-      const inverseLabel = getInverseLabel(forwardLabel, requesterGender, targetMember?.gender);
+      const targetGender = targetMember?.gender || 'Male';
       
-      // Insert forward: requester says target is [claimed_relationship]
+      // When requester says "I am [claimedRole] of target":
+      // - Requester's view of target is the inverse role (e.g. if requester is "daughter", target is "father")
+      // - Target's view of requester is claimedRole (e.g. target's child is "daughter")
+      const targetRoleToRequester = getInverseLabel(claimedRole, requesterGender, targetGender);
+      const requesterRoleToTarget = claimedRole;
+      
+      // Row 1: Requester -> Target (What target is to requester, e.g. "father")
       const forwardUuid = uuidv4();
       await conn.query(
         `INSERT INTO tbl_family_relationships 
@@ -347,14 +414,14 @@ export const approveAndLinkMember = async (
           forwardUuid, 
           request.requester_member_id, 
           request.target_member_id,
-          forwardLabel, 
-          inverseLabel, 
+          targetRoleToRequester, 
+          requesterRoleToTarget, 
           request.community_id, 
           approvedByMemberId
         ]
       );
       
-      // Insert inverse: target's relationship to requester
+      // Row 2: Target -> Requester (What requester is to target, e.g. "daughter")
       const inverseUuid = uuidv4();
       await conn.query(
         `INSERT INTO tbl_family_relationships 
@@ -365,8 +432,8 @@ export const approveAndLinkMember = async (
           inverseUuid, 
           request.target_member_id, 
           request.requester_member_id,
-          inverseLabel, 
-          forwardLabel, 
+          requesterRoleToTarget, 
+          targetRoleToRequester, 
           request.community_id, 
           approvedByMemberId
         ]
